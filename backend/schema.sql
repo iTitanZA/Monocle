@@ -1,0 +1,87 @@
+-- Monocle: Game Library Aggregator Schema
+-- SQLite 3.x
+
+-- Platforms (Steam, Epic, GOG, etc.) - maps to GOG PLATFORM_IDs
+CREATE TABLE IF NOT EXISTS platforms (
+    id INTEGER PRIMARY KEY,
+    platform_id TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Seed known platforms
+INSERT OR IGNORE INTO platforms (platform_id, display_name) VALUES
+    ('steam', 'Steam'),
+    ('epic', 'Epic Games Store'),
+    ('gog', 'GOG Galaxy'),
+    ('origin', 'Origin'),
+    ('uplay', 'Ubisoft Connect'),
+    ('test', 'Test Platform');
+
+-- Discovered GOG Galaxy community plugins
+CREATE TABLE IF NOT EXISTS plugins (
+    id INTEGER PRIMARY KEY,
+    platform_id TEXT NOT NULL REFERENCES platforms(platform_id),
+    path TEXT NOT NULL UNIQUE,
+    guid TEXT NOT NULL,
+    name TEXT,
+    version TEXT,
+    script TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    manifest_json TEXT,
+    discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (platform_id) REFERENCES platforms(platform_id)
+);
+
+-- Linked accounts (auth tokens, user IDs, credentials per platform)
+CREATE TABLE IF NOT EXISTS linked_accounts (
+    id INTEGER PRIMARY KEY,
+    platform_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    username TEXT,
+    credentials BLOB,
+    linked_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_synced_at TEXT,
+    UNIQUE(platform_id, user_id),
+    FOREIGN KEY (platform_id) REFERENCES platforms(platform_id)
+);
+
+-- Normalized game catalog (IGDB as master ID)
+CREATE TABLE IF NOT EXISTS games (
+    id INTEGER PRIMARY KEY,
+    igdb_id INTEGER UNIQUE,
+    title TEXT NOT NULL,
+    release_date TEXT,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Maps platform-specific IDs to games.igdb_id (or games.id if no igdb_id)
+CREATE TABLE IF NOT EXISTS game_external_ids (
+    id INTEGER PRIMARY KEY,
+    game_id INTEGER NOT NULL REFERENCES games(id),
+    platform_id TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    UNIQUE(platform_id, external_id),
+    FOREIGN KEY (platform_id) REFERENCES platforms(platform_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_game_external_ids_lookup
+    ON game_external_ids(platform_id, external_id);
+
+-- User's owned/installed games
+CREATE TABLE IF NOT EXISTS library_games (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES linked_accounts(id),
+    game_id INTEGER NOT NULL REFERENCES games(id),
+    platform_id TEXT NOT NULL,
+    platform_game_id TEXT NOT NULL,
+    installed_path TEXT,
+    last_synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (platform_id) REFERENCES platforms(platform_id),
+    UNIQUE(account_id, platform_id, platform_game_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_library_games_account ON library_games(account_id);
+CREATE INDEX IF NOT EXISTS idx_library_games_game ON library_games(game_id);

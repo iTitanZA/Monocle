@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.env
+.venv/
+venv/
+
+# Monocle
+*.db
+!docs/
+node_modules/
+*.log
+dist/
+.env
