@@ -50,7 +50,19 @@ export default function Settings() {
       {error && <p style={{ color: "#e74c3c" }}>{error}</p>}
       <ul>
         {linked.map((a) => (
-          <li key={a.platform_id}>{a.platform_id}: {a.username || a.platform_id}</li>
+          <li key={a.platform_id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem", padding: "0.5rem", background: "var(--surface-steel)", borderRadius: 4 }}>
+            <span>{a.platform_id}: <strong>{a.username || a.platform_id}</strong></span>
+            <button
+              onClick={() => {
+                if (!confirm(`Unlink ${a.platform_id}? This will remove local credentials and library data.`)) return;
+                const api = (window as Window & { monocleApi?: { unlinkAccount: (p: string) => Promise<unknown> } }).monocleApi;
+                api?.unlinkAccount(a.platform_id).then(refresh).catch(console.error);
+              }}
+              style={{ background: "#a94442", fontSize: "0.8rem", padding: "0.25rem 0.75rem" }}
+            >
+              Unlink
+            </button>
+          </li>
         ))}
       </ul>
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
@@ -63,7 +75,8 @@ export default function Settings() {
           <button
             onClick={() => {
               const api = (window as Window & { monocleApi?: { linkEpic: () => Promise<unknown> } }).monocleApi;
-              api?.linkEpic().then(() => refresh()).catch(console.error);
+              setError(null);
+              api?.linkEpic().then(() => refresh()).catch((e: Error) => setError(e?.message || "Epic link failed"));
             }}
           >
             Link Epic
@@ -73,7 +86,8 @@ export default function Settings() {
           <button
             onClick={() => {
               const api = (window as Window & { monocleApi?: { linkGog: () => Promise<unknown> } }).monocleApi;
-              api?.linkGog().then(() => refresh()).catch(console.error);
+              setError(null);
+              api?.linkGog().then(() => refresh()).catch((e: Error) => setError(e?.message || "GOG link failed"));
             }}
           >
             Link GOG

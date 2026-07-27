@@ -1,6 +1,8 @@
 """HTTP API for Electron to communicate with the Python sidecar."""
 
+import json
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +20,8 @@ from monocle.igdb import external_games as igdb_external_games
 from monocle.igdb import games as igdb_games
 from monocle.plugin_host import run_plugin
 from monocle.steam_vdf import get_installed_games
+from monocle.epic import authenticate_legendary, sync_epic_games
+import monocle.offline as offline_games_module
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +137,11 @@ async def link_account(data: LinkAccountRequest):
     creds_blob = data.credentials.encode("utf-8") if data.credentials else None
     conn = get_connection(app.state.db_path)
     try:
+        if platform_id == "epic" and data.credentials:
+            success = authenticate_legendary(data.credentials)
+            if not success:
+                raise HTTPException(status_code=400, detail="Legendary authentication failed")
+
         conn.execute(
             """
             INSERT INTO linked_accounts (platform_id, user_id, username, credentials, linked_at)
@@ -143,6 +152,26 @@ async def link_account(data: LinkAccountRequest):
                 linked_at = datetime('now')
             """,
             (platform_id, user_id, username, creds_blob),
+        )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.delete("/accounts/link/{platform}")
+async def unlink_account(platform: str):
+    """Unlink an account (remove credentials)."""
+    conn = get_connection(app.state.db_path)
+    try:
+        conn.execute(
+            "DELETE FROM linked_accounts WHERE platform_id = ?",
+            (platform.lower(),),
+        )
+        # Also remove cached library games for this platform
+        conn.execute(
+            "DELETE FROM library_games WHERE platform_id = ?",
+            (platform.lower(),),
         )
         conn.commit()
         return {"ok": True}
@@ -183,51 +212,159 @@ async def list_linked_accounts():
 
 @app.post("/sync/{platform}")
 async def sync_platform(platform: str):
-    """Sync library for a platform (Steam: VDF local installs)."""
+    """Sync library for a platform (Steam: VDF local installs + Web API owned games)."""
     conn = get_connection(app.state.db_path)
     try:
         account = conn.execute(
-            "SELECT id FROM linked_accounts WHERE platform_id = ? LIMIT 1",
+            "SELECT id, user_id FROM linked_accounts WHERE platform_id = ? LIMIT 1",
             (platform.lower(),),
         ).fetchone()
         if not account:
             raise HTTPException(status_code=400, detail=f"No linked account for {platform}")
         account_id = account[0]
+        user_id = account[1]  # steamid for Steam
+
+        synced_ids = set()
+        def _upsert_game(platform_id: str, external_id: str, name: str, install_path: str = "", thumbnail_url: str = ""):
+            nonlocal count
+            synced_ids.add(external_id)
+            row = conn.execute(
+                "SELECT game_id FROM game_external_ids WHERE platform_id = ? AND external_id = ?",
+                (platform_id, external_id),
+            ).fetchone()
+            
+            metadata = {}
+            if thumbnail_url:
+                metadata["thumbnail_url"] = thumbnail_url
+            metadata_json = json.dumps(metadata) if metadata else None
+
+            if row:
+                game_id = row[0]
+                # Update title or metadata if we have better info
+                updates = []
+                params = []
+                if name and not name.startswith("App "):
+                    updates.append("title = ?")
+                    params.append(name)
+                
+                if thumbnail_url:
+                    updates.append("metadata_json = ?")
+                    params.append(metadata_json)
+                
+                if updates:
+                    params.append(game_id)
+                    conn.execute(
+                        f"UPDATE games SET {', '.join(updates)}, updated_at = datetime('now') WHERE id = ?",
+                        tuple(params),
+                    )
+            else:
+                conn.execute(
+                    "INSERT INTO games (title, metadata_json, updated_at) VALUES (?, ?, datetime('now'))",
+                    (name or f"{platform_id.capitalize()} {external_id}", metadata_json),
+                )
+                game_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO game_external_ids (game_id, platform_id, external_id) VALUES (?, ?, ?)",
+                    (game_id, platform_id, external_id),
+                )
+            conn.execute(
+                f"""
+                INSERT INTO library_games (account_id, game_id, platform_id, platform_game_id, installed_path, last_synced_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(account_id, platform_id, platform_game_id) DO UPDATE SET
+                    installed_path = excluded.installed_path,
+                    last_synced_at = datetime('now')
+                """,
+                (account_id, game_id, platform_id, external_id, install_path),
+            )
+            count += 1
 
         if platform.lower() == "steam":
             count = 0
+            # Data structure to merge VDF and Web API results: appid -> {name, install_path, thumbnail_url}
+            steam_sync_data = {}
+
+            # 1. Scan local VDF files for installed games
             for game in get_installed_games():
-                row = conn.execute(
-                    "SELECT game_id FROM game_external_ids WHERE platform_id = 'steam' AND external_id = ?",
-                    (game.appid,),
-                ).fetchone()
-                if row:
-                    game_id = row[0]
-                else:
-                    conn.execute(
-                        "INSERT INTO games (title, updated_at) VALUES (?, datetime('now'))",
-                        (game.name or f"App {game.appid}",),
-                    )
-                    game_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-                    conn.execute(
-                        "INSERT INTO game_external_ids (game_id, platform_id, external_id) VALUES (?, 'steam', ?)",
-                        (game_id, game.appid),
-                    )
                 install_path = str(Path(game.library_path) / "steamapps" / "common" / game.installdir) if game.installdir else ""
+                steam_sync_data[game.appid] = {
+                    "name": game.name,
+                    "install_path": install_path,
+                    "thumbnail_url": ""
+                }
+
+            # 2. Fetch owned games from Steam Web API
+            steam_api_key = os.environ.get("STEAM_API_KEY", "")
+            if steam_api_key and user_id:
+                try:
+                    resp = requests.get(
+                        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/",
+                        params={
+                            "key": steam_api_key,
+                            "steamid": user_id,
+                            "format": "json",
+                            "include_appinfo": "1",
+                            "include_played_free_games": "1",
+                        },
+                        timeout=15,
+                    )
+                    resp.raise_for_status()
+                    api_games = resp.json().get("response", {}).get("games", [])
+                    for g in api_games:
+                        appid = str(g["appid"])
+                        thumb = f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/header.jpg"
+                        
+                        if appid in steam_sync_data:
+                            # Merge: update name and thumb, but KEEP install_path
+                            steam_sync_data[appid].update({
+                                "name": g.get("name", steam_sync_data[appid]["name"]),
+                                "thumbnail_url": thumb
+                            })
+                        else:
+                            # Add new owned game that isn't installed
+                            steam_sync_data[appid] = {
+                                "name": g.get("name", ""),
+                                "install_path": "",
+                                "thumbnail_url": thumb
+                            }
+                except Exception as e:
+                    logger.warning("Steam Web API fetch failed: %s", e)
+
+            # 3. Perform unified upsert
+            for appid, data in steam_sync_data.items():
+                _upsert_game("steam", appid, data["name"], data["install_path"], thumbnail_url=data["thumbnail_url"])
+
+            # 4. Cleanup: Remove games that are no longer in the account/filter
+            if synced_ids:
+                placeholders = ",".join(["?"] * len(synced_ids))
                 conn.execute(
-                    """
-                    INSERT INTO library_games (account_id, game_id, platform_id, platform_game_id, installed_path, last_synced_at)
-                    VALUES (?, ?, 'steam', ?, ?, datetime('now'))
-                    ON CONFLICT(account_id, platform_id, platform_game_id) DO UPDATE SET
-                        installed_path = excluded.installed_path,
-                        last_synced_at = datetime('now')
-                    """,
-                    (account_id, game_id, game.appid, install_path),
+                    f"DELETE FROM library_games WHERE account_id = ? AND platform_id = ? AND platform_game_id NOT IN ({placeholders})",
+                    (account_id, "steam", *synced_ids)
                 )
-                count += 1
+
             conn.commit()
             return {"synced": count}
+
+        elif platform.lower() == "epic":
+            count = 0
+            epic_games = sync_epic_games()
+            for game in epic_games:
+                _upsert_game("epic", game.app_name, game.display_name, game.install_location, thumbnail_url=game.thumbnail_url)
+            
+            # 3. Cleanup: Remove games that are no longer in the account/filter
+            if synced_ids:
+                placeholders = ",".join(["?"] * len(synced_ids))
+                conn.execute(
+                    f"DELETE FROM library_games WHERE account_id = ? AND platform_id = ? AND platform_game_id NOT IN ({placeholders})",
+                    (account_id, "epic", *synced_ids)
+                )
+
+            conn.commit()
+            return {"synced": len(epic_games)}
+
         raise HTTPException(status_code=400, detail=f"Sync not implemented for {platform}")
+    finally:
+        conn.close()
 
 
 @app.post("/normalize/igdb")
@@ -281,8 +418,6 @@ async def normalize_with_igdb():
         return {"updated": updated}
     finally:
         conn.close()
-    finally:
-        conn.close()
 
 
 CHEAPSHARK_BASE = "https://www.cheapshark.com/api/1.0"
@@ -290,17 +425,33 @@ STORE_IDS = {"steam": "1", "gog": "7", "epic": "25"}
 
 
 @app.get("/marketplace/deals")
-async def get_deals(store_ids: str | None = None):
-    """Fetch CheapShark deals. Filter by store_ids (comma-separated) for linked stores."""
-    url = f"{CHEAPSHARK_BASE}/deals?pageSize=60"
-    r = requests.get(url, timeout=15)
-    r.raise_for_status()
-    deals = r.json()
+async def get_deals(
+    store_ids: str | None = None,
+    upperPrice: int | None = None,
+    lowerPrice: int | None = None,
+    savings: int | None = None,
+    onSale: int | None = None,
+    pageNumber: int = 0,
+    title: str | None = None,
+):
+    """Fetch CheapShark deals with filters."""
+    params = {"pageSize": "60", "pageNumber": str(pageNumber)}
     if store_ids:
-        allowed = set(s.strip() for s in store_ids.split(",") if s.strip())
-        if allowed:
-            deals = [d for d in deals if str(d.get("storeID", "")) in allowed]
-    return deals
+        params["storeID"] = store_ids
+    if title:
+        params["title"] = title
+    if upperPrice is not None:
+        params["upperPrice"] = str(upperPrice)
+    if lowerPrice is not None:
+        params["lowerPrice"] = str(lowerPrice)
+    if savings is not None:
+        params["savings"] = str(savings)
+    if onSale is not None:
+        params["onSale"] = str(onSale)
+    
+    r = requests.get(f"{CHEAPSHARK_BASE}/deals", params=params, timeout=15)
+    r.raise_for_status()
+    return r.json()
 
 
 @app.get("/marketplace/stores")
@@ -318,7 +469,7 @@ async def get_library():
     try:
         rows = conn.execute(
             """
-            SELECT lg.id, lg.platform_id, lg.platform_game_id, lg.installed_path, g.title
+            SELECT lg.id, lg.platform_id, lg.platform_game_id, lg.installed_path, g.title, g.metadata_json
             FROM library_games lg
             JOIN games g ON g.id = lg.game_id
             ORDER BY g.title
@@ -327,6 +478,72 @@ async def get_library():
         return [dict(r) for r in rows]
     except Exception:
         return []
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Offline Games
+# ---------------------------------------------------------------------------
+
+class AddOfflineFolderRequest(BaseModel):
+    path: str
+
+
+@app.get("/offline/folders")
+async def get_offline_folders():
+    """List all configured offline scan folders."""
+    conn = get_connection(app.state.db_path)
+    try:
+        return offline_games_module.list_folders(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/offline/folders")
+async def add_offline_folder(data: AddOfflineFolderRequest):
+    """Add a folder to scan for offline games."""
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            folder = offline_games_module.add_folder(conn, data.path)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return folder
+    finally:
+        conn.close()
+
+
+@app.delete("/offline/folders/{folder_id}")
+async def remove_offline_folder(folder_id: int):
+    """Remove a configured offline scan folder and its discovered games."""
+    conn = get_connection(app.state.db_path)
+    try:
+        removed = offline_games_module.remove_folder(conn, folder_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.post("/offline/scan")
+async def scan_offline_games():
+    """Rescan all configured offline folders and update the game list."""
+    conn = get_connection(app.state.db_path)
+    try:
+        count = offline_games_module.scan_all(conn)
+        return {"scanned": count}
+    finally:
+        conn.close()
+
+
+@app.get("/offline/games")
+async def get_offline_games():
+    """Return the list of discovered offline games."""
+    conn = get_connection(app.state.db_path)
+    try:
+        return offline_games_module.list_games(conn)
     finally:
         conn.close()
 

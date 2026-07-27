@@ -84,12 +84,15 @@ def get_library_paths() -> list[str]:
     try:
         content = path.read_text(encoding="utf-8", errors="replace")
         data = _parse_vdf_simple(content)
-        lib_folders = data.get("LibraryFolders", data)
+        lib_folders = data.get("LibraryFolders") or data.get("libraryfolders") or data
         if isinstance(lib_folders, dict):
             paths = []
             for k, v in lib_folders.items():
-                if k.isdigit() and isinstance(v, str) and os.path.isdir(v):
-                    paths.append(v)
+                if k.isdigit():
+                    if isinstance(v, str) and os.path.isdir(v):
+                        paths.append(v)
+                    elif isinstance(v, dict) and "path" in v and os.path.isdir(v["path"]):
+                        paths.append(v["path"])
             return paths
     except Exception:
         pass

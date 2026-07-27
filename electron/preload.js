@@ -12,7 +12,15 @@ contextBridge.exposeInMainWorld("monocleApi", {
   getLinkedAccounts: () => ipcRenderer.invoke("monocle:getLinkedAccounts"),
   getSyncStatus: () => ipcRenderer.invoke("monocle:getSyncStatus"),
   syncPlatform: (platform) => ipcRenderer.invoke("monocle:syncPlatform", platform),
-  getDeals: (storeIds) => ipcRenderer.invoke("monocle:getDeals", storeIds),
+  getDeals: (storeIds, filters) => ipcRenderer.invoke("monocle:getDeals", storeIds, filters),
+  unlinkAccount: (platform) => ipcRenderer.invoke("monocle:unlinkAccount", platform),
   getStores: () => ipcRenderer.invoke("monocle:getStores"),
   openExternal: (url) => ipcRenderer.invoke("monocle:openExternal", url),
+  // Offline games
+  getOfflineFolders: () => ipcRenderer.invoke("monocle:getOfflineFolders"),
+  addOfflineFolder: () => ipcRenderer.invoke("monocle:addOfflineFolder"),
+  removeOfflineFolder: (id) => ipcRenderer.invoke("monocle:removeOfflineFolder", id),
+  scanOfflineGames: () => ipcRenderer.invoke("monocle:scanOfflineGames"),
+  getOfflineGames: () => ipcRenderer.invoke("monocle:getOfflineGames"),
+  openFolderInExplorer: (path) => ipcRenderer.invoke("monocle:openFolderInExplorer", path),
 });

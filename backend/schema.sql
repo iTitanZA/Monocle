@@ -16,7 +16,8 @@ INSERT OR IGNORE INTO platforms (platform_id, display_name) VALUES
     ('gog', 'GOG Galaxy'),
     ('origin', 'Origin'),
     ('uplay', 'Ubisoft Connect'),
-    ('test', 'Test Platform');
+    ('test', 'Test Platform'),
+    ('offline', 'Offline');
 
 -- Discovered GOG Galaxy community plugins
 CREATE TABLE IF NOT EXISTS plugins (
@@ -85,3 +86,25 @@ CREATE TABLE IF NOT EXISTS library_games (
 
 CREATE INDEX IF NOT EXISTS idx_library_games_account ON library_games(account_id);
 CREATE INDEX IF NOT EXISTS idx_library_games_game ON library_games(game_id);
+
+-- ---- Offline Games --------------------------------------------------------
+
+-- User-configured root folders to scan for offline games
+CREATE TABLE IF NOT EXISTS offline_folders (
+    id       INTEGER PRIMARY KEY,
+    path     TEXT NOT NULL UNIQUE,
+    added_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Discovered offline games (one row per direct subfolder of a scan root)
+CREATE TABLE IF NOT EXISTS offline_games (
+    id         INTEGER PRIMARY KEY,
+    folder_id  INTEGER NOT NULL REFERENCES offline_folders(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    path       TEXT NOT NULL UNIQUE,
+    has_capsule INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_offline_games_folder ON offline_games(folder_id);
+
