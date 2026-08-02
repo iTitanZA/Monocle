@@ -1,12 +1,12 @@
 const { app, BrowserWindow, ipcMain, shell, dialog, protocol } = require("electron");
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
-const { spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
 const { createAuthServer } = require("./auth-server");
+const { fetchApi, refreshAllowedRoots, isAllowed } = require("./installBridge");
 
 const isDev = process.env.NODE_ENV !== "production" && !app.isPackaged;
 const API_PORT = 38473;
-const API_BASE = `http://127.0.0.1:${API_PORT}`;
 
 let pythonProcess = null;
 let authServer = null;
@@ -24,28 +24,39 @@ function spawnPythonSidecar() {
   pythonProcess.stdout?.on("data", (d) => process.stdout.write(d));
   pythonProcess.stderr?.on("data", (d) => process.stderr.write(d));
   pythonProcess.on("error", (err) => console.error("Python sidecar error:", err));
-  pythonProcess.on("exit", (code) => console.log("Python sidecar exited:", code));
+  pythonProcess.on("exit", (code, signal) => {
+    pythonProcess = null;
+    if (code) {
+      console.error(
+        `Python sidecar exited with code ${code}. If the log above mentions ` +
+          `binding on port ${API_PORT}, an orphaned backend from a previous ` +
+          `run still owns it and will answer requests with a stale ` +
+          `environment. Stop it, then restart: ` +
+          `netstat -ano | findstr ${API_PORT}  ->  taskkill /PID <pid> /T /F`
+      );
+    } else {
+      console.log("Python sidecar exited:", code ?? signal);
+    }
+  });
 }
 
 function killPythonSidecar() {
-  if (pythonProcess) {
-    pythonProcess.kill();
-    pythonProcess = null;
+  if (!pythonProcess) return;
+  const proc = pythonProcess;
+  pythonProcess = null;
+  // On Windows, `python -m` spawns a child process; kill() only reaches the
+  // parent and leaves the uvicorn listener holding API_PORT. Kill the tree.
+  if (process.platform === "win32" && proc.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        stdio: "ignore",
+      });
+      return;
+    } catch {
+      // fall through to the portable kill below
+    }
   }
-}
-
-async function fetchApi(method, path, body) {
-  const opts = { method };
-  if (body) {
-    opts.body = JSON.stringify(body);
-    opts.headers = { "Content-Type": "application/json" };
-  }
-  const res = await fetch(`${API_BASE}${path}`, opts);
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(err || res.statusText);
-  }
-  return res.json();
+  proc.kill();
 }
 
 function createWindow() {
@@ -71,15 +82,35 @@ function createWindow() {
 app.whenReady().then(() => {
   // Register a custom protocol so the renderer can load local images
   // (e.g. capsule.png) without hitting CSP/file:// restrictions.
+  // Only files under configured install/offline folders are served (AC 8.6, 8.8).
   protocol.registerFileProtocol("local-file", (request, callback) => {
     const filePath = decodeURIComponent(
       request.url.replace(/^local-file:\/\//, "")
     );
-    callback({ path: filePath });
+    if (isAllowed(filePath)) {
+      callback({ path: filePath });
+    } else {
+      callback({ error: -10 }); // ACCESS_DENIED
+    }
   });
 
+  // The sidecar may still be starting up. Without at least one successful
+  // refresh, allowedRoots stays empty and every local-file:// image request is
+  // denied for the rest of the session. Retry in the background so a slow
+  // backend doesn't hold up the window.
+  const primeAllowedRoots = async () => {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      if (await refreshAllowedRoots()) return;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  };
+
   spawnPythonSidecar();
-  setTimeout(createWindow, 1200);
+  setTimeout(async () => {
+    await refreshAllowedRoots();
+    createWindow();
+    primeAllowedRoots();
+  }, 1200);
 });
 
 app.on("window-all-closed", () => {
@@ -345,11 +376,15 @@ ipcMain.handle("monocle:addOfflineFolder", async () => {
   });
   if (result.canceled || !result.filePaths.length) return null;
   const folderPath = result.filePaths[0];
-  return fetchApi("POST", "/offline/folders", { path: folderPath });
+  const folder = await fetchApi("POST", "/offline/folders", { path: folderPath });
+  await refreshAllowedRoots();
+  return folder;
 });
 
 ipcMain.handle("monocle:removeOfflineFolder", async (_, folderId) => {
-  return fetchApi("DELETE", `/offline/folders/${encodeURIComponent(folderId)}`);
+  const result = await fetchApi("DELETE", `/offline/folders/${encodeURIComponent(folderId)}`);
+  await refreshAllowedRoots();
+  return result;
 });
 
 ipcMain.handle("monocle:scanOfflineGames", async () => {
@@ -361,5 +396,82 @@ ipcMain.handle("monocle:getOfflineGames", async () => {
 });
 
 ipcMain.handle("monocle:openFolderInExplorer", async (_, folderPath) => {
-  shell.openPath(folderPath);
+  const result = await shell.openPath(folderPath);
+  if (result) throw new Error(result);
+});
+
+// ---------------------------------------------------------------------------
+// Install Folders
+// ---------------------------------------------------------------------------
+
+ipcMain.handle("monocle:getInstallFolders", async () => {
+  return fetchApi("GET", "/install/folders");
+});
+
+ipcMain.handle("monocle:addInstallFolder", async () => {
+  const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
+  if (result.canceled || !result.filePaths.length) return null;
+  const folder = await fetchApi("POST", "/install/folders", { path: result.filePaths[0] });
+  await refreshAllowedRoots();
+  return folder;
+});
+
+ipcMain.handle("monocle:removeInstallFolder", async (_, id) => {
+  const result = await fetchApi("DELETE", `/install/folders/${id}`);
+  await refreshAllowedRoots();
+  return result;
+});
+
+ipcMain.handle("monocle:scanInstallFolders", async () => {
+  const result = await fetchApi("POST", "/install/scan", undefined, 600000);
+  await refreshAllowedRoots();
+  return result;
+});
+
+ipcMain.handle("monocle:getInstallEntries", async () => {
+  return fetchApi("GET", "/install/entries");
+});
+
+ipcMain.handle("monocle:fetchInstallArtwork", async (_, overwrite) => {
+  return fetchApi("POST", "/install/artwork/fetch", { overwrite }, 600000);
+});
+
+ipcMain.handle("monocle:getInstallArtworkProgress", async () => {
+  return fetchApi("GET", "/install/artwork/progress");
+});
+
+// ---------------------------------------------------------------------------
+// Categories
+// ---------------------------------------------------------------------------
+
+ipcMain.handle("monocle:listCategories", async () => {
+  return fetchApi("GET", "/categories");
+});
+
+ipcMain.handle("monocle:createCategory", async (_, name) => {
+  return fetchApi("POST", "/categories", { name });
+});
+
+ipcMain.handle("monocle:renameCategory", async (_, id, name) => {
+  return fetchApi("PUT", `/categories/${encodeURIComponent(id)}`, { name });
+});
+
+ipcMain.handle("monocle:deleteCategory", async (_, id) => {
+  return fetchApi("DELETE", `/categories/${encodeURIComponent(id)}`);
+});
+
+ipcMain.handle("monocle:listMemberships", async () => {
+  return fetchApi("GET", "/categories/memberships");
+});
+
+ipcMain.handle("monocle:assignGame", async (_, id, source, key) => {
+  return fetchApi("POST", `/categories/${encodeURIComponent(id)}/games`, { game_source: source, source_key: key });
+});
+
+ipcMain.handle("monocle:unassignGame", async (_, id, source, key) => {
+  return fetchApi("DELETE", `/categories/${encodeURIComponent(id)}/games`, { game_source: source, source_key: key });
+});
+
+ipcMain.handle("monocle:purgeOrphans", async () => {
+  return fetchApi("POST", "/categories/purge");
 });

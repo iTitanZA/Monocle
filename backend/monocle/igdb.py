@@ -84,3 +84,63 @@ def games(igdb_ids: list[int]) -> list[dict[str, Any]]:
     ids_str = ",".join(str(x) for x in igdb_ids)
     body = f"where id = ({ids_str}); fields id,name,first_release_date,cover;"
     return _req("games", body)
+
+
+# --- Helpers for install-folder artwork resolution -----------------------
+
+# IGDB image size templates ordered by nominal width (ascending).
+_COVER_SIZES = [
+    ("t_cover_big", 264),
+    ("t_720p", 1280),
+    ("t_1080p", 1920),
+]
+
+
+def post_raw(endpoint: str, body: str, timeout: int = 15) -> requests.Response:
+    """Authenticated POST that returns the raw Response without
+    raise_for_status, so callers can inspect 429."""
+    token = _get_token()
+    client_id = os.environ.get("TWITCH_CLIENT_ID", "")
+    r = requests.post(
+        f"{IGDB_BASE}/{endpoint}",
+        headers={
+            "Client-ID": client_id,
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "text/plain",
+        },
+        data=body,
+        timeout=timeout,
+    )
+    return r
+
+
+def search_body(query: str, limit: int = 10) -> str:
+    """Build an IGDB search body with escaped quotes and a default limit of 10."""
+    escaped = query.replace('"', '\\"')
+    return f'search "{escaped}"; fields id,name,cover; limit {limit};'
+
+
+def covers_body(game_id: int) -> str:
+    """Build an IGDB covers endpoint body for a given game ID."""
+    return f"where game = {game_id}; fields image_id,width,height;"
+
+
+def cover_url(image_id: str, width: int) -> str:
+    """Return the IGDB image URL using the largest size template whose
+    nominal width is at or below the cover's native width, floored at
+    t_cover_big (264 px)."""
+    chosen = _COVER_SIZES[0]  # floor: t_cover_big
+    for size_name, nominal_width in _COVER_SIZES:
+        if nominal_width <= width:
+            chosen = (size_name, nominal_width)
+        else:
+            break
+    return f"https://images.igdb.com/igdb/image/upload/{chosen[0]}/{image_id}.jpg"
+
+
+def credentials_present() -> bool:
+    """True when both TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET are
+    present and non-whitespace in the environment."""
+    client_id = os.environ.get("TWITCH_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("TWITCH_CLIENT_SECRET", "").strip()
+    return bool(client_id and client_secret)

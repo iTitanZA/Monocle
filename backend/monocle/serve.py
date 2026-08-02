@@ -1,8 +1,11 @@
 """HTTP API for Electron to communicate with the Python sidecar."""
 
+import asyncio
+import dataclasses
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -18,10 +21,14 @@ from monocle.db import get_connection, init_db
 from monocle.discovery import discover_plugins
 from monocle.igdb import external_games as igdb_external_games
 from monocle.igdb import games as igdb_games
+from monocle.igdb import credentials_present as igdb_credentials_present
 from monocle.plugin_host import run_plugin
 from monocle.steam_vdf import get_installed_games
 from monocle.epic import authenticate_legendary, sync_epic_games
 import monocle.offline as offline_games_module
+import monocle.install_folders as install_folders_module
+import monocle.install_artwork as install_artwork_module
+import monocle.categories as categories_module
 
 logger = logging.getLogger(__name__)
 
@@ -109,13 +116,6 @@ def _uri_for_platform(platform: str, game_id: str, action: str) -> str:
 async def launch_game(platform: str, game_id: str):
     action = "run" if platform.lower() == "steam" else "launch"
     uri = _uri_for_platform(platform, game_id, action)
-    _open_uri(uri)
-    return {"ok": True}
-
-
-@app.post("/install/{platform}/{game_id}")
-async def install_game(platform: str, game_id: str):
-    uri = _uri_for_platform(platform, game_id, "install")
     _open_uri(uri)
     return {"ok": True}
 
@@ -490,6 +490,14 @@ class AddOfflineFolderRequest(BaseModel):
     path: str
 
 
+class AddInstallFolderRequest(BaseModel):
+    path: str
+
+
+class FetchArtworkRequest(BaseModel):
+    overwrite: bool = False
+
+
 @app.get("/offline/folders")
 async def get_offline_folders():
     """List all configured offline scan folders."""
@@ -544,6 +552,356 @@ async def get_offline_games():
     conn = get_connection(app.state.db_path)
     try:
         return offline_games_module.list_games(conn)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Install Folders
+# ---------------------------------------------------------------------------
+
+
+@app.get("/install/folders")
+async def get_install_folders():
+    """List all configured install folders."""
+    conn = get_connection(app.state.db_path)
+    try:
+        return install_folders_module.list_folders(conn)
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=500,
+            detail="Database configuration is unavailable",
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/install/folders")
+async def add_install_folder(data: AddInstallFolderRequest):
+    """Add a folder to scan for installed games."""
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            folder = install_folders_module.add_folder(conn, data.path)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return folder
+    finally:
+        conn.close()
+
+
+@app.delete("/install/folders/{folder_id}")
+async def remove_install_folder(folder_id: int):
+    """Remove a configured install folder and its entries."""
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            removed = install_folders_module.remove_folder(conn, folder_id)
+        except sqlite3.Error:
+            raise HTTPException(
+                status_code=500,
+                detail="Database configuration is unavailable",
+            )
+        if not removed:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+def _scan_in_thread(db_path: str):
+    """Open a connection in the worker thread, scan, and close it.
+
+    SQLite connections are bound to the thread that created them
+    (check_same_thread), so the connection must be opened here rather than
+    handed in from the event loop.
+    """
+    conn = get_connection(db_path)
+    try:
+        return install_folders_module.scan_all(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/install/scan")
+async def scan_install_folders():
+    """Rescan all configured install folders and update the entry list."""
+    try:
+        result = await asyncio.to_thread(_scan_in_thread, app.state.db_path)
+    except install_folders_module.ScanInProgress:
+        raise HTTPException(status_code=409, detail="A scan is already running")
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=500,
+            detail="Database configuration is unavailable",
+        )
+    return dataclasses.asdict(result)
+
+
+@app.get("/install/entries")
+async def get_install_entries():
+    """Return the list of discovered install entries."""
+    conn = get_connection(app.state.db_path)
+    try:
+        return install_folders_module.list_entries(conn)
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=500,
+            detail="Database configuration is unavailable",
+        )
+    finally:
+        conn.close()
+
+
+def _fetch_in_thread(db_path: str, overwrite: bool):
+    """Open a connection in the worker thread, run the fetch, and close it."""
+    conn = get_connection(db_path)
+    try:
+        return install_artwork_module.run_fetch(conn, overwrite)
+    finally:
+        conn.close()
+
+
+@app.post("/install/artwork/fetch")
+async def fetch_install_artwork(data: FetchArtworkRequest):
+    """Run IGDB artwork resolution for install entries."""
+    if not igdb_credentials_present():
+        raise HTTPException(
+            status_code=400,
+            detail="TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET are required",
+        )
+    try:
+        report = await asyncio.to_thread(
+            _fetch_in_thread, app.state.db_path, data.overwrite
+        )
+    except install_artwork_module.FetchInProgress:
+        raise HTTPException(
+            status_code=409,
+            detail="An artwork fetch run is already in progress",
+        )
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=500,
+            detail="Database configuration is unavailable",
+        )
+    # Convert FetchReport dataclass to dict, including nested EntryOutcome items
+    return dataclasses.asdict(report)
+
+
+@app.get("/install/artwork/progress")
+async def get_install_artwork_progress():
+    """Return live progress of an ongoing artwork fetch run."""
+    return install_artwork_module.progress()
+
+
+@app.post("/install/{platform}/{game_id}")
+async def install_game(platform: str, game_id: str):
+    """Trigger a game install via platform-specific URI."""
+    uri = _uri_for_platform(platform, game_id, "install")
+    _open_uri(uri)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Categories
+# ---------------------------------------------------------------------------
+
+
+class CreateCategoryRequest(BaseModel):
+    name: str
+
+
+class RenameCategoryRequest(BaseModel):
+    name: str
+
+
+class AssignGameRequest(BaseModel):
+    game_source: str
+    source_key: str
+
+
+class CategoryResponse(BaseModel):
+    id: int
+    name: str
+    membership_count: int = 0
+
+
+class DeleteCategoryResponse(BaseModel):
+    id: int
+    deleted_memberships: int
+
+
+class MembershipResponse(BaseModel):
+    category_id: int
+    game_source: str
+    source_key: str
+
+
+class PurgeResponse(BaseModel):
+    purged: int
+
+
+class PurgeRequest(BaseModel):
+    active_refs: list[list[str]]  # list of [game_source, source_key] pairs
+
+
+# ---------------------------------------------------------------------------
+# Category endpoints
+# ---------------------------------------------------------------------------
+
+# NOTE: /categories/memberships and /categories/purge must be registered
+# BEFORE /categories/{category_id} so FastAPI doesn't match "memberships"
+# or "purge" as an {id} path parameter.
+
+
+@app.get("/categories")
+async def list_categories():
+    """List all categories with membership counts."""
+    conn = get_connection(app.state.db_path)
+    try:
+        rows = categories_module.list_categories(conn)
+        return [CategoryResponse(**row) for row in rows]
+    finally:
+        conn.close()
+
+
+@app.post("/categories", status_code=201)
+async def create_category(data: CreateCategoryRequest):
+    """Create a new category."""
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            result = categories_module.create_category(conn, data.name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except categories_module.CategoryLimitReached as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except categories_module.CategoryConflict as e:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A category with this name already exists: {e.existing_name}",
+            )
+        return CategoryResponse(**result)
+    finally:
+        conn.close()
+
+
+@app.get("/categories/memberships")
+async def list_memberships():
+    """List all category membership records."""
+    conn = get_connection(app.state.db_path)
+    try:
+        rows = categories_module.list_memberships(conn)
+        return [MembershipResponse(**row) for row in rows]
+    finally:
+        conn.close()
+
+
+@app.post("/categories/purge")
+async def purge_orphaned_memberships(data: PurgeRequest):
+    """Purge category memberships whose game_ref is not in the active set."""
+    conn = get_connection(app.state.db_path)
+    try:
+        active_set = {(ref[0], ref[1]) for ref in data.active_refs}
+        result = categories_module.purge_orphans(conn, active_set)
+        return PurgeResponse(**result)
+    finally:
+        conn.close()
+
+
+@app.put("/categories/{category_id}")
+async def rename_category(category_id: int, data: RenameCategoryRequest):
+    """Rename an existing category."""
+    if category_id < 1:
+        raise HTTPException(
+            status_code=400, detail="Category identifier is not valid"
+        )
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            result = categories_module.rename_category(conn, category_id, data.name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except categories_module.CategoryNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except categories_module.CategoryConflict as e:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A category with this name already exists: {e.existing_name}",
+            )
+        # Fetch membership count for the response
+        count = conn.execute(
+            "SELECT COUNT(*) FROM category_memberships WHERE category_id = ?",
+            (category_id,),
+        ).fetchone()[0]
+        return CategoryResponse(id=result["id"], name=result["name"], membership_count=count)
+    finally:
+        conn.close()
+
+
+@app.delete("/categories/{category_id}")
+async def delete_category(category_id: int):
+    """Delete a category and all its memberships."""
+    if category_id < 1:
+        raise HTTPException(
+            status_code=400, detail="Category identifier is not valid"
+        )
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            result = categories_module.delete_category(conn, category_id)
+        except categories_module.CategoryNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Category {category_id} could not be deleted",
+            )
+        return DeleteCategoryResponse(**result)
+    finally:
+        conn.close()
+
+
+@app.post("/categories/{category_id}/games")
+async def assign_game_to_category(category_id: int, data: AssignGameRequest):
+    """Assign a game to a category."""
+    if category_id < 1:
+        raise HTTPException(
+            status_code=400, detail="Category identifier is not valid"
+        )
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            result = categories_module.assign_game(
+                conn, category_id, data.game_source, data.source_key
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except categories_module.CategoryNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        return result
+    finally:
+        conn.close()
+
+
+@app.delete("/categories/{category_id}/games")
+async def unassign_game_from_category(category_id: int, data: AssignGameRequest):
+    """Remove a game from a category."""
+    if category_id < 1:
+        raise HTTPException(
+            status_code=400, detail="Category identifier is not valid"
+        )
+    conn = get_connection(app.state.db_path)
+    try:
+        try:
+            result = categories_module.unassign_game(
+                conn, category_id, data.game_source, data.source_key
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except categories_module.CategoryNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        return result
     finally:
         conn.close()
 

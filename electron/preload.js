@@ -23,4 +23,21 @@ contextBridge.exposeInMainWorld("monocleApi", {
   scanOfflineGames: () => ipcRenderer.invoke("monocle:scanOfflineGames"),
   getOfflineGames: () => ipcRenderer.invoke("monocle:getOfflineGames"),
   openFolderInExplorer: (path) => ipcRenderer.invoke("monocle:openFolderInExplorer", path),
+  // Install folders
+  getInstallFolders: () => ipcRenderer.invoke("monocle:getInstallFolders"),
+  addInstallFolder: () => ipcRenderer.invoke("monocle:addInstallFolder"),
+  removeInstallFolder: (id) => ipcRenderer.invoke("monocle:removeInstallFolder", id),
+  scanInstallFolders: () => ipcRenderer.invoke("monocle:scanInstallFolders"),
+  getInstallEntries: () => ipcRenderer.invoke("monocle:getInstallEntries"),
+  fetchInstallArtwork: (overwrite) => ipcRenderer.invoke("monocle:fetchInstallArtwork", overwrite),
+  getInstallArtworkProgress: () => ipcRenderer.invoke("monocle:getInstallArtworkProgress"),
+  // Categories
+  listCategories: () => ipcRenderer.invoke("monocle:listCategories"),
+  createCategory: (name) => ipcRenderer.invoke("monocle:createCategory", name),
+  renameCategory: (id, name) => ipcRenderer.invoke("monocle:renameCategory", id, name),
+  deleteCategory: (id) => ipcRenderer.invoke("monocle:deleteCategory", id),
+  listMemberships: () => ipcRenderer.invoke("monocle:listMemberships"),
+  assignGame: (categoryId, gameSource, sourceKey) => ipcRenderer.invoke("monocle:assignGame", categoryId, gameSource, sourceKey),
+  unassignGame: (categoryId, gameSource, sourceKey) => ipcRenderer.invoke("monocle:unassignGame", categoryId, gameSource, sourceKey),
+  purgeOrphans: () => ipcRenderer.invoke("monocle:purgeOrphans"),
 });

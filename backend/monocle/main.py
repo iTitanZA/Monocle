@@ -8,6 +8,18 @@ import os
 import sys
 from pathlib import Path
 
+# Load .env from the project root so env vars (TWITCH_CLIENT_ID, STEAM_API_KEY, etc.)
+# are available even when the sidecar is launched outside of Electron (dev mode)
+# or when dotenv was loaded by Electron but the vars didn't propagate.
+_env_file = Path(__file__).resolve().parent.parent.parent / ".env"
+if _env_file.is_file():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(_env_file, override=False)
+    except ImportError:
+        # python-dotenv not installed — rely on Electron passing env via spawn
+        pass
+
 from monocle.db import init_db
 from monocle.discovery import discover_plugins
 from monocle.plugin_host import run_plugin
