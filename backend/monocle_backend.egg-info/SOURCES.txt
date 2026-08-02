@@ -3,9 +3,13 @@ pyproject.toml
 monocle/__init__.py
 monocle/db.py
 monocle/discovery.py
+monocle/epic.py
+monocle/igdb.py
 monocle/main.py
+monocle/offline.py
 monocle/plugin_host.py
 monocle/serve.py
+monocle/steam_vdf.py
 monocle_backend.egg-info/PKG-INFO
 monocle_backend.egg-info/SOURCES.txt
 monocle_backend.egg-info/dependency_links.txt

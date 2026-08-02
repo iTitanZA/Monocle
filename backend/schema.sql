@@ -108,3 +108,52 @@ CREATE TABLE IF NOT EXISTS offline_games (
 
 CREATE INDEX IF NOT EXISTS idx_offline_games_folder ON offline_games(folder_id);
 
+
+-- ---- Install Folders ------------------------------------------------------
+
+-- User-configured root folders containing game installation media
+CREATE TABLE IF NOT EXISTS install_folders (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    path     TEXT NOT NULL,
+    path_key TEXT NOT NULL UNIQUE,
+    added_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Discovered install entries (one row per direct subfolder of an install folder)
+CREATE TABLE IF NOT EXISTS install_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id  INTEGER NOT NULL REFERENCES install_folders(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    path_key   TEXT NOT NULL UNIQUE,
+    icon_file  TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_install_entries_folder ON install_entries(folder_id);
+
+
+-- ---- Categories -----------------------------------------------------------
+
+-- Category definitions
+CREATE TABLE IF NOT EXISTS categories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    name_key    TEXT NOT NULL UNIQUE,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Category membership: maps a category to a game via natural key
+CREATE TABLE IF NOT EXISTS category_memberships (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id   INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    game_source   TEXT NOT NULL CHECK (game_source IN ('launcher', 'offline', 'install')),
+    source_key    TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(category_id, game_source, source_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_category_memberships_category
+    ON category_memberships(category_id);
+CREATE INDEX IF NOT EXISTS idx_category_memberships_game
+    ON category_memberships(game_source, source_key);
