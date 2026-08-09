@@ -18,6 +18,7 @@ import hypothesis.strategies as st
 from hypothesis import given, settings, HealthCheck
 
 from monocle.install_folders import normalize_folder_path, path_key
+from tests.conftest import is_windows_reserved_name
 
 
 # ---------------------------------------------------------------------------
@@ -33,9 +34,14 @@ _dir_name_strategy = st.text(
     min_size=1,
     max_size=20,
 ).filter(
-    # Filter out names that are only dots/spaces (invalid on Windows)
-    # and names with trailing spaces or dots (Windows strips them).
-    lambda s: s.strip(" .") != "" and s == s.rstrip(" .")
+    # Filter out names that are only dots/spaces (invalid on Windows),
+    # names with trailing spaces or dots (Windows strips them), and
+    # reserved device names (they never become real directories).
+    lambda s: (
+        s.strip(" .") != ""
+        and s == s.rstrip(" .")
+        and not is_windows_reserved_name(s)
+    )
 )
 
 
@@ -177,7 +183,7 @@ def test_rejected_file_paths_no_store_change(db, tmp_path: Path, data):
     # Generate a file name and create an actual file
     filename = data.draw(
         st.text(alphabet=string.ascii_lowercase + string.digits, min_size=1, max_size=20)
-        .filter(lambda s: s.strip() != "")
+        .filter(lambda s: s.strip() != "" and not is_windows_reserved_name(s))
     )
     file_path = tmp_path / filename
     file_path.write_text("not a directory", encoding="utf-8")
@@ -274,7 +280,13 @@ from monocle.install_folders import list_folders
             alphabet=string.ascii_letters + string.digits + " _-",
             min_size=1,
             max_size=20,
-        ).filter(lambda s: s.strip(" .-") != "" and s == s.rstrip(" .")),
+        ).filter(
+            lambda s: (
+                s.strip(" .-") != ""
+                and s == s.rstrip(" .")
+                and not is_windows_reserved_name(s)
+            )
+        ),
         min_size=1,
         max_size=5,
         unique_by=str.casefold,
@@ -349,21 +361,12 @@ Property 5: Removing a folder deletes its entries and only its entries
 from monocle.install_folders import remove_folder, scan_all
 
 
-# Windows reserved device names that cannot be used as directory names
-_WINDOWS_RESERVED = frozenset(
-    n.upper() for n in (
-        "CON", "PRN", "AUX", "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    )
-)
-
 _safe_dir_name = st.text(
     alphabet=string.ascii_letters + string.digits + "_-",
     min_size=1,
     max_size=15,
 ).filter(
-    lambda s: s.strip(" .-") != "" and s.upper() not in _WINDOWS_RESERVED
+    lambda s: s.strip(" .-") != "" and not is_windows_reserved_name(s)
 )
 
 

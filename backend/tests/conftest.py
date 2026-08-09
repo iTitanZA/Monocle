@@ -7,6 +7,30 @@ import pytest
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
 
+# Windows reserved device names.  These address a device rather than a file, so
+# they can never become real directories: `mkdir NUL` reports success but
+# creates nothing, leaving Path.is_dir() False.
+WINDOWS_RESERVED_NAMES = frozenset((
+    "CON", "PRN", "AUX", "NUL", "CLOCK$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+))
+
+
+def is_windows_reserved_name(name: str) -> bool:
+    """True when name addresses a Windows reserved device instead of a file.
+
+    Matching is case-insensitive, ignores any extension, and ignores trailing
+    dots and spaces, because Windows strips those before resolving the name:
+    "nul", "NUL.txt" and "Nul. " all reach the NUL device.
+
+    Property tests that turn generated names into real directories must filter
+    these out on every platform, so a run on Linux and a run on Windows explore
+    the same examples.
+    """
+    stem = name.split(".", 1)[0].rstrip(" .")
+    return stem.upper() in WINDOWS_RESERVED_NAMES
+
 
 @pytest.fixture
 def db():
