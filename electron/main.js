@@ -1,9 +1,45 @@
 const { app, BrowserWindow, ipcMain, shell, dialog, protocol } = require("electron");
 const path = require("path");
-require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
+const fs = require("fs");
+
+// In a packaged build __dirname points inside app.asar, where no .env exists, so
+// the old single-path load silently produced an empty environment: STEAM_API_KEY
+// was missing and the backend quietly skipped the owned-games API entirely.
+// Look in the user's data directory first (secrets stay out of the installer),
+// then next to the unpacked resources, then the repo root for `npm run dev`.
+function loadEnvFile() {
+  const candidates = [
+    path.join(
+      process.env.LOCALAPPDATA || process.env.APPDATA || require("os").homedir(),
+      "Monocle",
+      ".env"
+    ),
+    path.join(process.resourcesPath || "", ".env"),
+    path.join(__dirname, "..", ".env"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      require("dotenv").config({ path: candidate });
+      console.log("Loaded environment from", candidate);
+      return candidate;
+    }
+  }
+  console.warn(
+    "No .env found. Steam owned-games sync and IGDB metadata need one at " +
+      candidates[0]
+  );
+  return null;
+}
+loadEnvFile();
+
 const { spawn, execFileSync } = require("child_process");
 const { createAuthServer } = require("./auth-server");
-const { fetchApi, refreshAllowedRoots, isAllowed } = require("./installBridge");
+const {
+  fetchApi,
+  refreshAllowedRoots,
+  isAllowed,
+  markBackendStarting,
+} = require("./installBridge");
 
 const isDev = process.env.NODE_ENV !== "production" && !app.isPackaged;
 const API_PORT = 38473;
@@ -59,7 +95,7 @@ function killPythonSidecar() {
   proc.kill();
 }
 
-function createWindow() {
+async function createWindow(ready) {
   const win = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -70,6 +106,13 @@ function createWindow() {
     },
     backgroundColor: "#3D2B1F",
   });
+
+  // Show the themed frame straight away, but hold the renderer until the
+  // sidecar is healthy. Library.tsx races its own 15s deadline on
+  // getInstallEntries/listCategories; starting that clock against a
+  // still-booting backend is what produced the errors on a cold start.
+  if (ready) await ready;
+  if (win.isDestroyed()) return;
 
   if (isDev) {
     win.loadURL("http://localhost:5173");
@@ -106,11 +149,12 @@ app.whenReady().then(() => {
   };
 
   spawnPythonSidecar();
-  setTimeout(async () => {
-    await refreshAllowedRoots();
-    createWindow();
-    primeAllowedRoots();
-  }, 1200);
+  // Gate on the sidecar answering /health rather than guessing a fixed delay.
+  // A cold boot can take far longer than the old 1200ms allowance, which is why
+  // the first launch after a restart failed and the second always worked.
+  const ready = markBackendStarting();
+  createWindow(ready);
+  primeAllowedRoots();
 });
 
 app.on("window-all-closed", () => {
@@ -121,11 +165,27 @@ app.on("window-all-closed", () => {
 app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     spawnPythonSidecar();
-    createWindow();
+    createWindow(markBackendStarting());
   }
 });
 
 app.on("before-quit", killPythonSidecar);
+
+// Also kill on SIGINT/SIGTERM so Ctrl+C in the dev terminal cleans up properly
+process.on("SIGINT", () => {
+  killPythonSidecar();
+  app.quit();
+});
+process.on("SIGTERM", () => {
+  killPythonSidecar();
+  app.quit();
+});
+
+// Renderer can request a clean exit
+ipcMain.handle("monocle:quitApp", () => {
+  killPythonSidecar();
+  app.quit();
+});
 
 ipcMain.handle("monocle:discoverPlugins", async () => {
   return fetchApi("GET", "/plugins");
@@ -474,4 +534,30 @@ ipcMain.handle("monocle:unassignGame", async (_, id, source, key) => {
 
 ipcMain.handle("monocle:purgeOrphans", async () => {
   return fetchApi("POST", "/categories/purge");
+});
+
+// ---------------------------------------------------------------------------
+// Marketplace Sites
+// ---------------------------------------------------------------------------
+
+ipcMain.handle("monocle:getMarketplaceSites", async () => {
+  return fetchApi("GET", "/marketplace/sites");
+});
+
+ipcMain.handle("monocle:getSiteCacheEntries", async (_, siteId, page, pageSize) => {
+  let qs = `page=${page || 1}`;
+  if (pageSize) qs += `&page_size=${pageSize}`;
+  return fetchApi("GET", `/marketplace/sites/${encodeURIComponent(siteId)}/entries?${qs}`);
+});
+
+ipcMain.handle("monocle:crawlSite", async (_, siteId) => {
+  return fetchApi("POST", `/marketplace/sites/${encodeURIComponent(siteId)}/crawl`, undefined, 600000);
+});
+
+ipcMain.handle("monocle:clearAndCrawlSite", async (_, siteId) => {
+  return fetchApi("POST", `/marketplace/sites/${encodeURIComponent(siteId)}/crawl/full`, undefined, 600000);
+});
+
+ipcMain.handle("monocle:getCrawlProgress", async (_, siteId) => {
+  return fetchApi("GET", `/marketplace/sites/${encodeURIComponent(siteId)}/crawl/progress`);
 });

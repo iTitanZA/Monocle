@@ -18,6 +18,7 @@ export default function Marketplace() {
   const [deals, setDeals] = useState<Deal[]>([]);
   const [linkedStoreIds, setLinkedStoreIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const api = (window as Window & {
@@ -41,8 +42,10 @@ export default function Marketplace() {
         setLinkedStoreIds(ids);
         const data = await api.getDeals(ids.length > 0 ? ids : undefined);
         setDeals(Array.isArray(data) ? data : []);
+        setError(null);
       } catch (e) {
         console.error(e);
+        setError(e instanceof Error ? e.message : String(e));
       }
       setLoading(false);
     };
@@ -99,8 +102,12 @@ export default function Marketplace() {
       } else {
         setDeals(newDeals);
       }
+      setError(null);
     } catch (e) {
+      // Without this the page renders an empty list and looks like "no deals
+      // match", which is indistinguishable from the upstream API refusing us.
       console.error(e);
+      setError(e instanceof Error ? e.message : String(e));
     }
     setLoading(false);
   };
@@ -186,10 +193,29 @@ export default function Marketplace() {
       </div>
 
       <p>Deals from your linked stores (Steam, GOG, Epic).</p>
+      {error && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: "1rem",
+            padding: "0.75rem 1rem",
+            borderRadius: 6,
+            border: "1px solid rgba(232,163,61,0.5)",
+            color: "var(--warning, #E8A33D)",
+          }}
+        >
+          ⚠ Deals could not be loaded: {error}
+        </div>
+      )}
       {loading && deals.length === 0 ? (
         <p>Loading...</p>
       ) : (
         <>
+          {!error && deals.length === 0 && (
+            <p style={{ color: "rgba(255,255,255,0.4)" }}>
+              No deals match the current filters.
+            </p>
+          )}
           <ul style={{ listStyle: "none", padding: 0 }}>
             {deals.map((d) => (
               <li key={d.dealID} className="card" style={{ marginBottom: "0.5rem", display: "flex", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
