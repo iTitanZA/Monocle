@@ -157,3 +157,46 @@ CREATE INDEX IF NOT EXISTS idx_category_memberships_category
     ON category_memberships(category_id);
 CREATE INDEX IF NOT EXISTS idx_category_memberships_game
     ON category_memberships(game_source, source_key);
+
+
+-- ---- Marketplace Sites ----------------------------------------------------
+
+-- Site registry: pluggable marketplace site configurations
+CREATE TABLE IF NOT EXISTS marketplace_sites (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id             TEXT NOT NULL UNIQUE CHECK(length(site_id) BETWEEN 1 AND 64),
+    display_name        TEXT NOT NULL CHECK(length(display_name) BETWEEN 1 AND 128),
+    base_url            TEXT NOT NULL CHECK(length(base_url) BETWEEN 1 AND 2048),
+    listing_start_url   TEXT NOT NULL CHECK(length(listing_start_url) BETWEEN 1 AND 2048),
+    pagination_pattern  TEXT NOT NULL CHECK(length(pagination_pattern) BETWEEN 1 AND 2048),
+    active              INTEGER NOT NULL DEFAULT 1,
+    last_synced_at      TEXT,
+    newest_slug         TEXT,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Seed FitGirl as the default marketplace site
+INSERT OR IGNORE INTO marketplace_sites
+    (site_id, display_name, base_url, listing_start_url, pagination_pattern, active)
+VALUES
+    ('fitgirl', 'FitGirl', 'https://fitgirl-repacks.site',
+     'https://fitgirl-repacks.site/?ref=cybrhome',
+     'https://fitgirl-repacks.site/page/{page}/', 1);
+
+-- Cached game listings from marketplace sites
+CREATE TABLE IF NOT EXISTS site_cache (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id         TEXT NOT NULL REFERENCES marketplace_sites(site_id) ON DELETE CASCADE,
+    title           TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 512),
+    thumbnail_url   TEXT CHECK(length(thumbnail_url) <= 2048),
+    source_url      TEXT NOT NULL CHECK(length(source_url) BETWEEN 1 AND 2048),
+    slug            TEXT NOT NULL,
+    cached_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(site_id, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_site_cache_site_date
+    ON site_cache(site_id, cached_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_site_cache_slug
+    ON site_cache(site_id, slug);

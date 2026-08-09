@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import requests
@@ -29,6 +30,9 @@ import monocle.offline as offline_games_module
 import monocle.install_folders as install_folders_module
 import monocle.install_artwork as install_artwork_module
 import monocle.categories as categories_module
+import monocle.marketplace_sites as marketplace_sites_module
+import monocle.site_cache as site_cache_module
+import monocle.site_crawler as site_crawler_module
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +60,13 @@ async def startup():
     db_path = get_db_path()
     init_db(db_path)
     app.state.db_path = db_path
+
+
+@app.get("/health")
+async def health():
+    """Liveness probe. Electron polls this before opening the window so the
+    renderer never fires IPC calls at a sidecar that is still importing."""
+    return {"ok": True, "db_path": getattr(app.state, "db_path", None)}
 
 
 @app.get("/plugins")
@@ -283,6 +294,12 @@ async def sync_platform(platform: str):
             count = 0
             # Data structure to merge VDF and Web API results: appid -> {name, install_path, thumbnail_url}
             steam_sync_data = {}
+            warnings: list[str] = []
+            # The owned-games list is the only source that knows about games the
+            # user has bought but not installed. If that leg does not succeed we
+            # only have the local VDF scan, which is a strict subset -- treating
+            # it as the full picture would delete every uninstalled game below.
+            owned_ok = False
 
             # 1. Scan local VDF files for installed games
             for game in get_installed_games():
@@ -295,7 +312,18 @@ async def sync_platform(platform: str):
 
             # 2. Fetch owned games from Steam Web API
             steam_api_key = os.environ.get("STEAM_API_KEY", "")
-            if steam_api_key and user_id:
+            if not steam_api_key:
+                warnings.append(
+                    "STEAM_API_KEY is not set, so only locally installed games "
+                    "could be synced. Games you own but have not installed will "
+                    "not appear until the key is available to the backend."
+                )
+            elif not user_id:
+                warnings.append(
+                    "The linked Steam account has no SteamID stored. Unlink and "
+                    "re-link Steam to sync owned games."
+                )
+            else:
                 try:
                     resp = requests.get(
                         "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/",
@@ -309,11 +337,21 @@ async def sync_platform(platform: str):
                         timeout=15,
                     )
                     resp.raise_for_status()
-                    api_games = resp.json().get("response", {}).get("games", [])
+                    payload = resp.json().get("response", {})
+                    api_games = payload.get("games", [])
+                    if not api_games:
+                        # Steam answers 200 with an empty body when "Game details"
+                        # on the profile is not public.
+                        warnings.append(
+                            "Steam returned no owned games. Set your profile's "
+                            "'Game details' privacy to Public, then sync again."
+                        )
+                    else:
+                        owned_ok = True
                     for g in api_games:
                         appid = str(g["appid"])
                         thumb = f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/header.jpg"
-                        
+
                         if appid in steam_sync_data:
                             # Merge: update name and thumb, but KEEP install_path
                             steam_sync_data[appid].update({
@@ -329,13 +367,16 @@ async def sync_platform(platform: str):
                             }
                 except Exception as e:
                     logger.warning("Steam Web API fetch failed: %s", e)
+                    warnings.append(f"Steam Web API request failed: {e}")
 
             # 3. Perform unified upsert
             for appid, data in steam_sync_data.items():
                 _upsert_game("steam", appid, data["name"], data["install_path"], thumbnail_url=data["thumbnail_url"])
 
-            # 4. Cleanup: Remove games that are no longer in the account/filter
-            if synced_ids:
+            # 4. Cleanup: Remove games that are no longer in the account/filter.
+            # Only safe when the owned-games list came back; otherwise synced_ids
+            # holds installed games alone and this would purge the rest.
+            if synced_ids and owned_ok:
                 placeholders = ",".join(["?"] * len(synced_ids))
                 conn.execute(
                     f"DELETE FROM library_games WHERE account_id = ? AND platform_id = ? AND platform_game_id NOT IN ({placeholders})",
@@ -343,7 +384,7 @@ async def sync_platform(platform: str):
                 )
 
             conn.commit()
-            return {"synced": count}
+            return {"synced": count, "warnings": warnings}
 
         elif platform.lower() == "epic":
             count = 0
@@ -360,7 +401,7 @@ async def sync_platform(platform: str):
                 )
 
             conn.commit()
-            return {"synced": len(epic_games)}
+            return {"synced": len(epic_games), "warnings": []}
 
         raise HTTPException(status_code=400, detail=f"Sync not implemented for {platform}")
     finally:
@@ -904,6 +945,121 @@ async def unassign_game_from_category(category_id: int, data: AssignGameRequest)
         return result
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Marketplace Sites
+# ---------------------------------------------------------------------------
+
+
+@app.get("/marketplace/sites")
+async def list_marketplace_sites():
+    """Return all active site configurations."""
+    conn = get_connection(app.state.db_path)
+    try:
+        return marketplace_sites_module.list_sites(conn, active_only=True)
+    finally:
+        conn.close()
+
+
+@app.get("/marketplace/sites/{site_id}")
+async def get_marketplace_site(site_id: str):
+    """Return a single site config or 404."""
+    conn = get_connection(app.state.db_path)
+    try:
+        site = marketplace_sites_module.get_site(conn, site_id)
+        if site is None:
+            raise HTTPException(status_code=404, detail=f"Site '{site_id}' not found")
+        return site
+    finally:
+        conn.close()
+
+
+@app.get("/marketplace/sites/{site_id}/entries")
+async def get_site_entries(site_id: str, page: int = 1, page_size: int = 20):
+    """Return paginated cached entries for a site."""
+    conn = get_connection(app.state.db_path)
+    try:
+        site = marketplace_sites_module.get_site(conn, site_id)
+        if site is None:
+            raise HTTPException(status_code=404, detail=f"Site '{site_id}' not found")
+        return site_cache_module.get_entries(conn, site_id, page=page, page_size=page_size)
+    finally:
+        conn.close()
+
+
+def _crawl_in_thread(db_path: str, site_id: str, full: bool = False) -> None:
+    """Open a connection in the worker thread and run the crawl.
+
+    SQLite connections are bound to the thread that created them,
+    so the connection must be opened here rather than passed from the route.
+    """
+    conn = get_connection(db_path)
+    try:
+        if full:
+            site_crawler_module.full_crawl(conn, site_id)
+        else:
+            site_crawler_module.incremental_crawl(conn, site_id)
+    finally:
+        conn.close()
+
+
+@app.post("/marketplace/sites/{site_id}/crawl")
+async def crawl_site(site_id: str):
+    """Start an incremental crawl for the given site in a background thread."""
+    conn = get_connection(app.state.db_path)
+    try:
+        site = marketplace_sites_module.get_site(conn, site_id)
+        if site is None:
+            raise HTTPException(status_code=404, detail=f"Site '{site_id}' not found")
+    finally:
+        conn.close()
+
+    # Check if a crawl is already in progress
+    if site_crawler_module._lock.locked():
+        raise HTTPException(
+            status_code=409, detail="A crawl is already in progress"
+        )
+
+    thread = threading.Thread(
+        target=_crawl_in_thread,
+        args=(app.state.db_path, site_id),
+        daemon=True,
+    )
+    thread.start()
+    return site_crawler_module.get_progress()
+
+
+@app.post("/marketplace/sites/{site_id}/crawl/full")
+async def full_crawl_site(site_id: str):
+    """Clear cache and start a full crawl in a background thread."""
+    conn = get_connection(app.state.db_path)
+    try:
+        site = marketplace_sites_module.get_site(conn, site_id)
+        if site is None:
+            raise HTTPException(status_code=404, detail=f"Site '{site_id}' not found")
+    finally:
+        conn.close()
+
+    # Check if a crawl is already in progress
+    if site_crawler_module._lock.locked():
+        raise HTTPException(
+            status_code=409, detail="A crawl is already in progress"
+        )
+
+    thread = threading.Thread(
+        target=_crawl_in_thread,
+        args=(app.state.db_path, site_id, True),
+        daemon=True,
+    )
+    thread.start()
+    return site_crawler_module.get_progress()
+
+
+@app.get("/marketplace/sites/{site_id}/crawl/progress")
+async def get_crawl_progress(site_id: str):
+    """Return current crawl progress."""
+    return site_crawler_module.get_progress()
 
 
 def run_server(host: str = "127.0.0.1", port: int = 38473):

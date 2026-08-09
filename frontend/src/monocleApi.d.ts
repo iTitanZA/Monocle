@@ -29,13 +29,57 @@ export interface CategoryMembership {
   source_key: string;
 }
 
+export interface MarketplaceSite {
+  id: number;
+  site_id: string;
+  display_name: string;
+  base_url: string;
+  listing_start_url: string;
+  pagination_pattern: string;
+  active: boolean;
+  last_synced_at: string | null;
+  newest_slug: string | null;
+}
+
+export interface SiteCacheEntry {
+  id: number;
+  title: string;
+  thumbnail_url: string | null;
+  source_url: string;
+  slug: string;
+  cached_at: string;
+}
+
+export interface SiteCachePage {
+  entries: SiteCacheEntry[];
+  has_more: boolean;
+  total: number;
+}
+
+export interface CrawlProgress {
+  running: boolean;
+  site_id: string;
+  pages_fetched: number;
+  entries_added: number;
+  current_page: number;
+}
+
+export interface CrawlResult {
+  success: boolean;
+  pages_fetched: number;
+  entries_added: number;
+  stopped_reason: string;
+  error_message: string | null;
+  failed_page: number | null;
+}
+
 export interface MonocleApi {
   discoverPlugins: () => Promise<Array<{ platform: string; guid: string; name: string; version: string; script: string }>>;
   runPlugin: (platform: string) => Promise<{ platform: string; features: string[]; status: string }>;
   getLibrary: () => Promise<Array<{ id: number; platform_id: string; platform_game_id: string; installed_path: string | null; title: string; metadata_json?: string | null }>>;
   launchGame: (platform: string, gameId: string) => Promise<void>;
   installGame: (platform: string, gameId: string) => Promise<void>;
-  syncPlatform: (platform: string) => Promise<void>;
+  syncPlatform: (platform: string) => Promise<{ synced: number; warnings: string[] }>;
   getLinkedAccounts: () => Promise<Array<{ platform_id: string; user_id: string; username: string }>>;
   linkSteam: () => Promise<void>;
   linkEpic: () => Promise<void>;
@@ -69,6 +113,14 @@ export interface MonocleApi {
   assignGame: (categoryId: number, gameSource: string, sourceKey: string) => Promise<{ ok: boolean }>;
   unassignGame: (categoryId: number, gameSource: string, sourceKey: string) => Promise<{ ok: boolean; message?: string }>;
   purgeOrphans: () => Promise<{ purged: number }>;
+  // Marketplace Sites
+  getMarketplaceSites: () => Promise<MarketplaceSite[]>;
+  getSiteCacheEntries: (siteId: string, page?: number, pageSize?: number) => Promise<SiteCachePage>;
+  crawlSite: (siteId: string) => Promise<CrawlResult>;
+  clearAndCrawlSite: (siteId: string) => Promise<CrawlResult>;
+  getCrawlProgress: (siteId: string) => Promise<CrawlProgress>;
+  // App lifecycle
+  quitApp: () => Promise<void>;
 }
 
 declare global {

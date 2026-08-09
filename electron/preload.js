@@ -40,4 +40,12 @@ contextBridge.exposeInMainWorld("monocleApi", {
   assignGame: (categoryId, gameSource, sourceKey) => ipcRenderer.invoke("monocle:assignGame", categoryId, gameSource, sourceKey),
   unassignGame: (categoryId, gameSource, sourceKey) => ipcRenderer.invoke("monocle:unassignGame", categoryId, gameSource, sourceKey),
   purgeOrphans: () => ipcRenderer.invoke("monocle:purgeOrphans"),
+  // Marketplace Sites
+  getMarketplaceSites: () => ipcRenderer.invoke("monocle:getMarketplaceSites"),
+  getSiteCacheEntries: (siteId, page, pageSize) => ipcRenderer.invoke("monocle:getSiteCacheEntries", siteId, page, pageSize),
+  crawlSite: (siteId) => ipcRenderer.invoke("monocle:crawlSite", siteId),
+  clearAndCrawlSite: (siteId) => ipcRenderer.invoke("monocle:clearAndCrawlSite", siteId),
+  getCrawlProgress: (siteId) => ipcRenderer.invoke("monocle:getCrawlProgress", siteId),
+  // App lifecycle
+  quitApp: () => ipcRenderer.invoke("monocle:quitApp"),
 });

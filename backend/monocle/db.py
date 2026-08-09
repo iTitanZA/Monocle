@@ -5,6 +5,8 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
+from monocle.marketplace_sites import seed_default_sites
+
 
 def get_schema_path() -> Path:
     """Path to schema.sql relative to this package."""
@@ -24,6 +26,9 @@ def init_db(db_path: str) -> sqlite3.Connection:
         conn.executescript(f.read())
 
     conn.commit()
+
+    seed_default_sites(conn)
+
     return conn
 
 

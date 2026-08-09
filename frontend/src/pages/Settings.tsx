@@ -1,5 +1,172 @@
 import { useEffect, useRef, useState } from "react";
-import type { InstallFolder, FetchReport, ArtworkProgress, Category } from "../monocleApi";
+import type { InstallFolder, FetchReport, ArtworkProgress, Category, MarketplaceSite, CrawlProgress } from "../monocleApi";
+
+// ---------------------------------------------------------------------------
+// Marketplace Sites Section
+// ---------------------------------------------------------------------------
+
+function MarketplaceSitesSection() {
+  const [sites, setSites] = useState<MarketplaceSite[]>([]);
+  const [crawlingStatus, setCrawlingStatus] = useState<Record<string, CrawlProgress | null>>({});
+  const [errors, setErrors] = useState<Record<string, string | null>>({});
+  const pollIntervals = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+
+  const loadSites = async () => {
+    try {
+      const result = await window.monocleApi?.getMarketplaceSites();
+      if (result) setSites(result);
+    } catch {
+      // silently fail on load
+    }
+  };
+
+  useEffect(() => {
+    loadSites();
+    return () => {
+      for (const id of Object.keys(pollIntervals.current)) {
+        clearInterval(pollIntervals.current[id]);
+      }
+    };
+  }, []);
+
+  const stopPolling = (siteId: string) => {
+    if (pollIntervals.current[siteId]) {
+      clearInterval(pollIntervals.current[siteId]);
+      delete pollIntervals.current[siteId];
+    }
+  };
+
+  const handleCrawl = async (siteId: string, displayName: string, full: boolean) => {
+    setErrors((prev) => ({ ...prev, [siteId]: null }));
+    setCrawlingStatus((prev) => ({
+      ...prev,
+      [siteId]: { running: true, site_id: siteId, pages_fetched: 0, entries_added: 0, current_page: 0 },
+    }));
+
+    try {
+      // Fire the crawl — backend starts a thread and returns immediately
+      if (full) {
+        await window.monocleApi?.clearAndCrawlSite(siteId);
+      } else {
+        await window.monocleApi?.crawlSite(siteId);
+      }
+
+      // Small delay to let the background thread start and acquire the lock
+      await new Promise(r => setTimeout(r, 500));
+
+      // Poll until the crawl finishes
+      let finalProgress: CrawlProgress | null = null as CrawlProgress | null;
+      await new Promise<void>((resolve) => {
+        const interval = setInterval(async () => {
+          try {
+            const progress = await window.monocleApi?.getCrawlProgress(siteId);
+            if (progress) {
+              setCrawlingStatus((prev) => ({ ...prev, [siteId]: progress }));
+              if (!progress.running) {
+                finalProgress = progress;
+                clearInterval(interval);
+                delete pollIntervals.current[siteId];
+                resolve();
+              }
+            }
+          } catch {
+            // ignore polling errors, keep trying
+          }
+        }, 2000);
+        pollIntervals.current[siteId] = interval;
+      });
+
+      // Crawl finished — reload sites to get updated last_synced_at
+      setCrawlingStatus((prev) => ({ ...prev, [siteId]: null }));
+      const oldSyncedAt = sites.find(s => s.site_id === siteId)?.last_synced_at;
+      await loadSites();
+
+      // If no entries were added and last_synced_at didn't change, report an issue
+      if (finalProgress && finalProgress.entries_added === 0 && finalProgress.pages_fetched === 0) {
+        const updatedSites = await window.monocleApi?.getMarketplaceSites();
+        const updatedSite = updatedSites?.find(s => s.site_id === siteId);
+        if (!updatedSite?.last_synced_at || updatedSite.last_synced_at === oldSyncedAt) {
+          setErrors((prev) => ({
+            ...prev,
+            [siteId]: `${displayName}: Crawl failed — could not fetch pages from site`,
+          }));
+        }
+      }
+    } catch (e: unknown) {
+      stopPolling(siteId);
+      setCrawlingStatus((prev) => ({ ...prev, [siteId]: null }));
+      setErrors((prev) => ({
+        ...prev,
+        [siteId]: `${displayName}: ${e instanceof Error ? e.message : String(e)}`,
+      }));
+    }
+  };
+
+  const isCrawling = (siteId: string) => {
+    return crawlingStatus[siteId]?.running === true;
+  };
+
+  return (
+    <>
+      <h2>Marketplace Sites</h2>
+      {sites.length === 0 ? (
+        <p>No marketplace sites configured</p>
+      ) : (
+        <ul style={{ listStyle: "none", padding: 0 }}>
+          {sites.map((site) => (
+            <li
+              key={site.site_id}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                marginBottom: "0.75rem",
+                padding: "0.75rem",
+                background: "var(--surface-steel)",
+                borderRadius: 4,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <strong>{site.display_name}</strong>
+                  <span style={{ marginLeft: "1rem", fontSize: "0.85rem", color: "rgba(255,255,255,0.6)" }}>
+                    Last Fetched:{" "}
+                    {site.last_synced_at
+                      ? new Date(site.last_synced_at).toLocaleString()
+                      : "Never"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: "0.5rem" }}>
+                  <button
+                    onClick={() => handleCrawl(site.site_id, site.display_name, false)}
+                    disabled={isCrawling(site.site_id)}
+                  >
+                    Fetch New Games
+                  </button>
+                  <button
+                    onClick={() => handleCrawl(site.site_id, site.display_name, true)}
+                    disabled={isCrawling(site.site_id)}
+                  >
+                    Clear Cache &amp; Re-fetch
+                  </button>
+                </div>
+              </div>
+              {isCrawling(site.site_id) && crawlingStatus[site.site_id] && (
+                <p style={{ fontSize: "0.85rem", color: "rgba(255,255,255,0.6)", marginTop: "0.5rem" }}>
+                  Pages processed: {crawlingStatus[site.site_id]!.pages_fetched}
+                </p>
+              )}
+              {errors[site.site_id] && (
+                <p style={{ color: "#e74c3c", marginTop: "0.5rem" }}>
+                  {errors[site.site_id]}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Category Manager Section
@@ -570,6 +737,7 @@ export default function Settings() {
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
 
   const refresh = () => {
     const api = window.monocleApi;
@@ -691,9 +859,16 @@ export default function Settings() {
             onClick={() => {
               setSyncing(true);
               setError(null);
+              setSyncWarnings([]);
               window.monocleApi
                 ?.syncPlatform("steam")
-                .then(() => refresh())
+                .then((result) => {
+                  // A sync can succeed at the HTTP level and still be partial --
+                  // e.g. only the local install scan ran. Say so instead of
+                  // looking like a clean sync that found nothing new.
+                  setSyncWarnings(result?.warnings ?? []);
+                  refresh();
+                })
                 .catch((e: Error) => setError(e?.message || "Sync failed"))
                 .finally(() => setSyncing(false));
             }}
@@ -706,6 +881,15 @@ export default function Settings() {
               Last: {syncStatus.steam}
             </span>
           )}
+          {syncWarnings.map((w, i) => (
+            <div
+              key={i}
+              role="alert"
+              style={{ marginTop: "0.5rem", color: "var(--warning, #E8A33D)", fontSize: "0.9em" }}
+            >
+              ⚠ {w}
+            </div>
+          ))}
         </>
       )}
 
@@ -716,6 +900,10 @@ export default function Settings() {
       {/* Category Manager */}
       <hr style={{ margin: "2rem 0", borderColor: "rgba(255,255,255,0.1)" }} />
       <CategoryManagerSection />
+
+      {/* Marketplace Sites */}
+      <hr style={{ margin: "2rem 0", borderColor: "rgba(255,255,255,0.1)" }} />
+      <MarketplaceSitesSection />
 
       {/* Plugins */}
       <hr style={{ margin: "2rem 0", borderColor: "rgba(255,255,255,0.1)" }} />
