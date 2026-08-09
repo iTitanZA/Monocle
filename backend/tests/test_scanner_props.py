@@ -31,6 +31,7 @@ from monocle.install_folders import (
     IGNORE_FILENAME,
     MAX_TITLE_LEN,
 )
+from tests.conftest import is_windows_reserved_name
 
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
@@ -77,7 +78,11 @@ _dir_name_st = st.text(
     min_size=1,
     max_size=30,
 ).filter(
-    lambda s: s.strip(" .") != "" and s.strip() != ""
+    lambda s: (
+        s.strip(" .") != ""
+        and s.strip() != ""
+        and not is_windows_reserved_name(s)
+    )
 )
 
 # Strategy for file names that won't collide with directory names
@@ -836,24 +841,9 @@ def test_skipped_missing_folder_preserves_entries(dir_names):
             db.close()
 
 
-# Windows reserved device names that cannot be used as directory names
-_WIN_RESERVED = frozenset(
-    n.upper() for n in (
-        "CON", "PRN", "AUX", "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    )
-)
-
-# Strategy for dir names safe on Windows (filters reserved device names)
-_safe_dir_name_st = _dir_name_st.filter(
-    lambda s: s.upper() not in _WIN_RESERVED
-)
-
-
 @given(
     dir_names=st.lists(
-        _safe_dir_name_st,
+        _dir_name_st,
         min_size=2,
         max_size=4,
         unique=True,
@@ -935,7 +925,7 @@ Property 11: Reported scan count equals persisted entry count
 
 @given(
     dir_names=st.lists(
-        _safe_dir_name_st,
+        _dir_name_st,
         min_size=1,
         max_size=6,
         unique=True,
@@ -1015,7 +1005,7 @@ _entry_icon_st = st.sampled_from([None, "png", "jpg"])
 
 @given(
     dir_names=st.lists(
-        _safe_dir_name_st,
+        _dir_name_st,
         min_size=1,
         max_size=8,
         unique=True,
@@ -1126,7 +1116,7 @@ from unittest.mock import patch
 
 @given(
     dir_names=st.lists(
-        _safe_dir_name_st,
+        _dir_name_st,
         min_size=2,
         max_size=4,
         unique=True,
