@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from monocle import marketplace_sites, site_cache, site_parser
+from monocle import HTTP_HEADERS, marketplace_sites, site_cache, site_parser
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +142,17 @@ def incremental_crawl(
                 )
 
             if status_code >= 500:
+                _progress.running = False
+                return CrawlResult(
+                    success=False,
+                    pages_fetched=total_pages_fetched,
+                    entries_added=total_entries_added,
+                    stopped_reason="error",
+                    error_message=f"HTTP {status_code} on page {page_num}",
+                    failed_page=page_num,
+                )
+
+            if status_code != 200:
                 _progress.running = False
                 return CrawlResult(
                     success=False,
@@ -444,7 +455,7 @@ def _fetch_page(url: str, timeout: int = 30) -> tuple[int, str]:
 
     Raises on network error or timeout.
     """
-    response = requests.get(url, timeout=timeout)
+    response = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
     return response.status_code, response.text
 
 
