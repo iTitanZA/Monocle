@@ -464,6 +464,32 @@ async def normalize_with_igdb():
 CHEAPSHARK_BASE = "https://www.cheapshark.com/api/1.0"
 STORE_IDS = {"steam": "1", "gog": "7", "epic": "25"}
 
+# CheapShark rejects requests with a missing or generic User-Agent (the default
+# "python-requests/x.y" counts as generic) with a 400. Identify the client.
+CHEAPSHARK_HEADERS = {
+    "User-Agent": "Monocle/0.1.0 (+https://github.com/iTitanZA/Monocle) game-library-manager"
+}
+
+
+def _cheapshark_get(path: str, params: dict | None = None):
+    """GET a CheapShark endpoint, translating failures into a readable error."""
+    try:
+        r = requests.get(
+            f"{CHEAPSHARK_BASE}{path}",
+            params=params or {},
+            headers=CHEAPSHARK_HEADERS,
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"CheapShark request failed: {e}")
+    if not r.ok:
+        detail = r.text[:300].strip() or f"HTTP {r.status_code}"
+        raise HTTPException(status_code=502, detail=f"CheapShark returned {r.status_code}: {detail}")
+    try:
+        return r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="CheapShark returned a non-JSON response")
+
 
 @app.get("/marketplace/deals")
 async def get_deals(
@@ -490,17 +516,13 @@ async def get_deals(
     if onSale is not None:
         params["onSale"] = str(onSale)
     
-    r = requests.get(f"{CHEAPSHARK_BASE}/deals", params=params, timeout=15)
-    r.raise_for_status()
-    return r.json()
+    return _cheapshark_get("/deals", params)
 
 
 @app.get("/marketplace/stores")
 async def get_stores():
     """Fetch CheapShark store list."""
-    r = requests.get(f"{CHEAPSHARK_BASE}/stores", timeout=15)
-    r.raise_for_status()
-    return r.json()
+    return _cheapshark_get("/stores")
 
 
 @app.get("/library")
