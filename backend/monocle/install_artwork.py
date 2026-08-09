@@ -23,7 +23,7 @@ from typing import Protocol
 
 import requests
 
-from monocle import igdb
+from monocle import HTTP_HEADERS, igdb
 from monocle.install_folders import list_entries, scan_all
 
 logger = logging.getLogger(__name__)
@@ -459,7 +459,9 @@ def _process_entry(entry_path: str, entry_title: str, had_icon: bool) -> str | N
     url = igdb.cover_url(image_id, cover_width)
 
     try:
-        dl_resp = requests.get(url, timeout=DOWNLOAD_TIMEOUT, stream=True)
+        dl_resp = requests.get(
+            url, headers=HTTP_HEADERS, timeout=DOWNLOAD_TIMEOUT, stream=True
+        )
     except Exception as exc:
         return _reason("download", exc)
 
