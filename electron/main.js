@@ -47,12 +47,54 @@ const API_PORT = 38473;
 let pythonProcess = null;
 let authServer = null;
 
+/**
+ * Kill whatever is listening on our API port before starting.
+ *
+ * If the app is killed rather than closed cleanly (crash, Task Manager, a
+ * machine that powered off), killPythonSidecar never runs and the old sidecar
+ * keeps the port. The next launch's sidecar then fails to bind and exits, and
+ * because the orphan still answers /health the app talks to it quite happily --
+ * with whatever environment that older process was started with. That is how a
+ * correctly configured app reports "STEAM_API_KEY is not set".
+ *
+ * The port is ours alone, so anything holding it is a leftover of ours.
+ */
+function reclaimApiPort(port) {
+  if (process.platform !== "win32") return;
+  try {
+    const out = execFileSync("netstat", ["-ano"], { encoding: "utf8" });
+    const pids = new Set();
+    for (const line of out.split(/\r?\n/)) {
+      const cols = line.trim().split(/\s+/);
+      // TCP  <local>  <foreign>  LISTENING  <pid>
+      if (cols.length < 5 || cols[0] !== "TCP") continue;
+      if (cols[3] !== "LISTENING") continue;
+      if (!cols[1].endsWith(`:${port}`)) continue;
+      const pid = cols[4];
+      if (pid && pid !== "0" && Number(pid) !== process.pid) pids.add(pid);
+    }
+    for (const pid of pids) {
+      try {
+        execFileSync("taskkill", ["/PID", pid, "/T", "/F"], { stdio: "ignore" });
+        console.warn(`Reclaimed port ${port} from orphaned process ${pid}`);
+      } catch {
+        // Not ours to kill, or already gone -- the bind below will report it.
+      }
+    }
+  } catch {
+    // netstat unavailable; fall through and let the bind attempt decide.
+  }
+}
+
 function spawnPythonSidecar() {
   const isPackaged = app.isPackaged;
   const backendPath = isPackaged
     ? path.join(process.resourcesPath, "backend")
     : path.join(__dirname, "..", "backend");
   const pythonCmd = process.platform === "win32" ? "python" : "python3";
+  // Take the port back first, otherwise this spawn loses the race to an orphan
+  // and the app silently runs against the older process.
+  reclaimApiPort(API_PORT);
   pythonProcess = spawn(pythonCmd, ["-m", "monocle.main", "serve", "--port", String(API_PORT)], {
     cwd: backendPath,
     env: { ...process.env },
@@ -70,6 +112,17 @@ function spawnPythonSidecar() {
           `environment. Stop it, then restart: ` +
           `netstat -ano | findstr ${API_PORT}  ->  taskkill /PID <pid> /T /F`
       );
+      // A packaged app has no console, so this message was invisible to users
+      // exactly when it mattered most. Say it where it can be seen.
+      if (!app.isQuitting) {
+        dialog.showErrorBox(
+          "Monocle backend failed to start",
+          `The backend exited with code ${code}.\n\n` +
+            `Another process may still be using port ${API_PORT}. If the ` +
+            `problem persists, sign out and back in, or restart your PC, then ` +
+            `launch Monocle again.`
+        );
+      }
     } else {
       console.log("Python sidecar exited:", code ?? signal);
     }
@@ -77,6 +130,9 @@ function spawnPythonSidecar() {
 }
 
 function killPythonSidecar() {
+  // We force-kill below, which surfaces as a non-zero exit. Mark the shutdown so
+  // the exit handler does not mistake our own teardown for a startup failure.
+  app.isQuitting = true;
   if (!pythonProcess) return;
   const proc = pythonProcess;
   pythonProcess = null;
@@ -120,6 +176,21 @@ async function createWindow(ready) {
   } else {
     win.loadFile(path.join(__dirname, "../frontend/dist/index.html"));
   }
+}
+
+// Two copies of Monocle would fight over API_PORT: the second one's sidecar
+// loses the bind, and the second window then drives the first one's backend.
+// Focus the existing window instead.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    const [win] = BrowserWindow.getAllWindows();
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
 }
 
 app.whenReady().then(() => {
